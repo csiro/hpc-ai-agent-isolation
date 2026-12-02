@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Trusted interpreter for blessed Slurm batch scripts.
+
+The sbatch helper replaces a blessed script's shebang with this launcher and
+embeds metadata containing the original shebang and script arguments. Unlike
+namespace-job-launcher, this launcher deliberately does NOT enter
+namespace-isolation.sh: blessed jobs are the narrow, explicit bypass path.
+"""
+
+import base64
+import json
+import os
+import sys
+import tempfile
+
+META_PREFIX = b"# NSI_BLESSED_META_B64="
+
+
+def die(msg):
+    print(f"blessed-job-launcher: {msg}", file=sys.stderr)
+    raise SystemExit(126)
+
+
+def parse_shebang(first_line):
+    if not first_line.startswith(b"#!"):
+        die("original script metadata does not contain a shebang")
+
+    raw = first_line[2:].rstrip(b"\r\n").lstrip(b" \t")
+    if not raw:
+        die("empty original shebang")
+
+    split_at = None
+    for i, b in enumerate(raw):
+        if b in (0x20, 0x09):
+            split_at = i
+            break
+
+    if split_at is None:
+        interp_b = raw
+        opt_b = None
+    else:
+        interp_b = raw[:split_at]
+        opt_b = raw[split_at:].strip(b" \t") or None
+
+    try:
+        interp = os.fsdecode(interp_b)
+        optional = os.fsdecode(opt_b) if opt_b is not None else None
+    except Exception as exc:
+        die(f"cannot decode original shebang: {exc}")
+
+    if not interp.startswith("/"):
+        die("original shebang interpreter must be an absolute path")
+    return interp, optional
+
+
+def main(argv):
+    if len(argv) < 2:
+        die("missing transformed blessed batch-script path")
+
+    transformed_path = argv[1]
+    try:
+        with open(transformed_path, "rb") as fh:
+            _launcher_line = fh.readline()
+            metadata_line = fh.readline()
+            rest = fh.read()
+    except OSError as exc:
+        die(f"cannot read transformed blessed batch script: {exc}")
+
+    if not metadata_line.startswith(META_PREFIX):
+        die("blessed batch metadata is missing")
+
+    try:
+        meta = json.loads(
+            base64.b64decode(
+                metadata_line[len(META_PREFIX):].strip(), validate=True
+            ).decode("utf-8")
+        )
+    except Exception as exc:
+        die(f"invalid blessed batch metadata: {exc}")
+
+    if meta.get("version") != 1:
+        die("unsupported blessed batch metadata version")
+
+    try:
+        first_line = base64.b64decode(meta["original_first_line_b64"], validate=True)
+        script_args = meta["script_args"]
+    except Exception as exc:
+        die(f"incomplete blessed batch metadata: {exc}")
+
+    if not isinstance(script_args, list) or not all(isinstance(x, str) for x in script_args):
+        die("invalid blessed script arguments")
+
+    # Replace inherited policy and stale namespace/helper state for this host job.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("NAMESPACE_ISOLATION_") and not k.startswith("NSI_BLESSED_")}
+    snapshot = meta.get("policy_snapshot")
+    if snapshot is not None:
+        env["NSI_BLESSED_POLICY_B64"] = base64.b64encode(
+            json.dumps(snapshot, separators=(",", ":")).encode()).decode("ascii")
+    env["NSI_BLESSED_POLICY_RUNNER"] = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)), "namespace-policy-run")
+
+    if 'streams' in meta:
+        # Real sbatch stops scanning at this executable sentinel. The original
+        # interpreter never sees it; all accepted directives became helper argv.
+        sentinel = b'exit 126 # NSI_DIRECTIVE_BOUNDARY\n'
+        if not rest.startswith(sentinel):
+            die('missing submission directive boundary')
+        rest = rest[len(sentinel):]
+    original = first_line + rest
+    interp, optional = parse_shebang(first_line)
+
+    # Execute an immutable snapshot of the blessed script. The helper has
+    # already selected and snapshotted the file from the true blessed root.
+    tmp = tempfile.TemporaryFile(mode="w+b")
+    tmp.write(original)
+    tmp.flush()
+    tmp.seek(0)
+    fd = tmp.fileno()
+    os.set_inheritable(fd, True)
+    fd_path = f"/proc/self/fd/{fd}"
+
+    command = [interp]
+    if optional is not None:
+        command.append(optional)
+    command.append(fd_path)
+    command.extend(script_args)
+
+    if 'streams' in meta:
+        from nsi_job_streams import blessed_streams, attach
+        try:
+            attach(blessed_streams(meta['streams'], snapshot, env))
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            die('cannot establish application streams: ' + str(exc))
+
+    try:
+        os.execve(interp, command, env)
+    except OSError as exc:
+        die(f"cannot exec blessed script interpreter: {exc}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

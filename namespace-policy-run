@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Run one simple block under a blessed job's captured policy; no submissions."""
+import base64
+import json
+import os
+import subprocess
+import sys
+
+
+def main():
+    args = sys.argv[1:]
+    payload = os.environ.get('NSI_BLESSED_POLICY_B64', '')
+    if args and args[0] in ('-h', '--help'):
+        print('Usage: namespace-policy-run [--metadata-b64 BASE64] -- COMMAND [ARG ...]')
+        return 0
+    if args[:1] == ['--metadata-b64'] and len(args) >= 2:
+        payload = args[1]
+        args = args[2:]
+    if not args or args[0] != '--' or len(args) < 2:
+        raise ValueError('expected -- COMMAND [ARG ...]')
+    if os.environ.get('NAMESPACE_ISOLATION_ACTIVE') == '1':
+        raise ValueError('invoke from the blessed job outside isolation; group checks in one block')
+    if not payload:
+        raise ValueError('no captured policy; submit the blessed script through the suite')
+    meta = json.loads(base64.b64decode(payload, validate=True).decode('utf-8'))
+    if not isinstance(meta, dict) or meta.get('version') != 1:
+        raise ValueError('unsupported policy snapshot version')
+    script = meta.get('isolation_script')
+    policy = meta.get('policy_args')
+    if not isinstance(script, str) or not os.path.isabs(script) or '\0' in script:
+        raise ValueError('invalid isolation script path')
+    if not isinstance(policy, list) or not all(isinstance(x, str) and '\0' not in x for x in policy):
+        raise ValueError('invalid policy arguments')
+    flags = {'--no-default-home-rw', '--allow-srun', '--allow-ssh', '--quiet-groups', '--quiet'}
+    paths = {'--sbatch-spool-dir', '--rw', '--ro', '--hide', '--blessed-dir', '--allow-ssh-key'}
+    i = 0
+    while i < len(policy):
+        option = policy[i]
+        i += 1
+        if option == '--job-scope-id':
+            import re
+            if i == len(policy) or not re.fullmatch(r'[0-9a-f]{16,64}', policy[i]):
+                raise ValueError('invalid job scope')
+            i += 1
+        elif option in paths:
+            if i == len(policy) or not os.path.isabs(policy[i]):
+                raise ValueError('policy path must be absolute')
+            i += 1
+        elif option not in flags:
+            raise ValueError('unsupported policy option: ' + option)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('NAMESPACE_ISOLATION_')}
+    # close_fds prevents accidental inheritance of blessed-job handles. Standard
+    # streams are intentional; shell redirections must be inside the block.
+    result = subprocess.run([script] + policy + ['--no-submissions', '--'] + args[1:],
+                            env=env, close_fds=True)
+    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, TypeError) as exc:
+        print('namespace-policy-run: ' + str(exc), file=sys.stderr)
+        sys.exit(126)

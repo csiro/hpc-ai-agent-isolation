@@ -1,0 +1,81 @@
+# Trusted one-shot Bash environment for Mode 1 SSH commands on CSIRO HPC.
+#
+# This file is sourced by Bash through BASH_ENV only after the mount/user
+# namespace policy has been established.  It intentionally reproduces the
+# environment-building portion of the CSIRO login setup without sourcing the
+# full /etc/profile or /apps/scutils/etc/startup/sc.profile login lifecycle.
+
+# Do not let nested non-interactive Bash processes repeat full initialization.
+unset BASH_ENV
+
+# Environment Modules' system initializer is root-managed and selects the
+# installed Modules implementation.  It is intentionally narrower than the
+# complete /etc/profile startup path.
+if [[ ! -r /etc/profile.d/modules.sh ]]; then
+    echo "ERROR: CSIRO Modules initializer is unavailable: /etc/profile.d/modules.sh" >&2
+    return 1
+fi
+. /etc/profile.d/modules.sh
+
+# Avoid a pager/terminal prompt from Environment Modules in non-PTY sessions.
+export MODULES_PAGER=cat
+
+# Reproduce the non-interactive environment portion of sc.profile.  These are
+# conveniences for commands *after* policy construction; they are not inputs
+# to namespace-isolation.sh.
+export STOREDIR="/datastore/$USER"
+export FLUSHDIR="/scratch3/$USER"
+export SCRATCHDIR="/scratch3/$USER"
+export SCRATCH3DIR="/scratch3/$USER"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+export GROUP="$(id -gn)"
+
+# Establish the CSIRO module search path from the site-maintained source.
+MODULES_PATH_FILE=/apps/scutils/etc/modulespath
+if [[ ! -r "$MODULES_PATH_FILE" ]]; then
+    echo "ERROR: CSIRO module-path definition is unavailable: $MODULES_PATH_FILE" >&2
+    return 1
+fi
+
+if [[ "${MODULEPATH:-}" != *apps/* ]]; then
+    MODULEPATH="$(
+        awk '
+            { sub(/[ \t#].*$/, "") }
+            NF { paths[++n] = $0 }
+            END {
+                for (i = 1; i <= n; i++) {
+                    if (i > 1) printf ":"
+                    printf "%s", paths[i]
+                }
+            }
+        ' "$MODULES_PATH_FILE"
+    )"
+
+    # Match the site behavior for the generic petrichor-login hostname.
+    if [[ "${HOSTNAME:-}" == petrichor-login ]]; then
+        MODULEPATH="${MODULEPATH%:/projects/workspace/modulefiles}"
+    fi
+fi
+
+# Mirror the current site sc.profile cluster selection and /var/apps_<cluster>
+# preference, but without eval.  Petrichor and Virga have separate /apps and
+# /home filesystems, so hostname-based selection is significant even though the
+# surrounding login setup is otherwise very similar.
+case "${HOSTNAME:-}" in
+    virga*|g[0-9]*|rviz?-[0-9]*|dgx*) cluster=virga ;;
+    *)                                cluster=petrichor ;;
+esac
+
+var_apps="/var/apps_${cluster}"
+if [[ -d "$var_apps/modules/modulefiles" ]]; then
+    MODULEPATH="${MODULEPATH//\/apps\//$var_apps/}"
+fi
+export MODULEPATH
+
+# Follow site-maintained defaults instead of pinning versions in this suite.
+module load SC slurm gcc
+if [[ "$cluster" == virga ]]; then
+    module load cuda-driver
+fi
+
+unset cluster var_apps MODULES_PATH_FILE

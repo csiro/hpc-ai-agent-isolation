@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Forced-command entry point for Mode 1 SSH access.
+#
+# The SSH client is untrusted. In particular, SSH_ORIGINAL_COMMAND and the
+# incoming SSH environment must never influence namespace policy. The only
+# policy input accepted here is a server-side declarative file whose pathname
+# is fixed by the authorized_keys forced command.
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SUITE_DIR="$(dirname -- "$SELF")"
+ISOLATION="$SUITE_DIR/namespace-isolation.sh"
+SSH_COMMAND="$SUITE_DIR/namespace-ssh-command"
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  namespace-ssh-entrypoint --policy-file /absolute/path/to/policy.conf
+
+This program is intended to be used as an OpenSSH authorized_keys forced
+command. The policy-file pathname must be fixed server-side; do not derive it
+from SSH_ORIGINAL_COMMAND or an SSH-supplied environment variable.
+USAGE
+}
+
+POLICY_FILE=""
+while (($#)); do
+    case "$1" in
+        --policy-file)
+            (($# >= 2)) || { echo "ERROR: $1 requires a path" >&2; exit 2; }
+            POLICY_FILE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+[[ -n "$POLICY_FILE" ]] || { echo "ERROR: --policy-file is required" >&2; exit 2; }
+[[ "$POLICY_FILE" = /* ]] || { echo "ERROR: policy file path must be absolute" >&2; exit 2; }
+# Load trusted parser code from the suite, never from the policy file.
+source "$SUITE_DIR/namespace-policy-file.sh"
+load_policy_file "$POLICY_FILE"
+HOST_UID="$(id -u)"
+WORKDIR="$POLICY_FILE_WORKDIR"
+SITE_INIT="$POLICY_FILE_SITE_INIT"
+POLICY_ARGS=("${POLICY_FILE_EXPANDED_ARGS[@]}")
+[[ -x "$ISOLATION" ]] || { echo "ERROR: isolation script is unavailable: $ISOLATION" >&2; exit 1; }
+[[ -x "$SSH_COMMAND" ]] || { echo "ERROR: SSH command launcher is unavailable: $SSH_COMMAND" >&2; exit 1; }
+
+# Protect the policy-file directory from modification by the resulting sandbox.
+# The file has already been parsed, but keeping its server-side source read-only
+# prevents the agent from changing policy for a later scoped-key connection.
+POLICY_FILE_DIR="$(dirname -- "$(readlink -f -- "$POLICY_FILE")")"
+POLICY_ARGS+=(--ro "$POLICY_FILE_DIR")
+
+# The server account identity is derived locally, never from SSH environment.
+ACCOUNT_NAME="$(id -un)"
+ACCOUNT_HOME="$(getent passwd "$HOST_UID" | cut -d: -f6)"
+[[ -n "$ACCOUNT_HOME" && -d "$ACCOUNT_HOME" ]] || {
+    echo "ERROR: cannot determine account home directory" >&2
+    exit 1
+}
+
+if [[ -n "$WORKDIR" ]]; then
+    [[ -d "$WORKDIR" ]] || { echo "ERROR: WORKDIR does not exist: $WORKDIR" >&2; exit 1; }
+    cd -- "$WORKDIR"
+else
+    cd -- "$ACCOUNT_HOME"
+fi
+
+# Do not propagate the incoming SSH environment wholesale. A deliberately
+# small, server-constructed environment prevents SendEnv/SetEnv/AcceptEnv from
+# becoming policy inputs.
+SAFE_PATH="/cm/shared/apps/slurm/current/bin:/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin"
+
+ORIGINAL_COMMAND="${SSH_ORIGINAL_COMMAND-}"
+if [[ -z "$ORIGINAL_COMMAND" ]]; then
+    echo "ERROR: this scoped SSH key requires a remote command; interactive shell access is disabled" >&2
+    exit 1
+fi
+
+# Preserve CSIRO's server-side login gate without sourcing the full site login
+# profile.  Run it before mount isolation so a policy that hides /data cannot
+# accidentally hide the system-reservation lock checked by sc.common.login.
+# The script cannot set this process's environment; its role here is only to
+# permit/refuse the login and emit the site's quota/reservation warnings.
+if [[ "$SITE_INIT" == csiro-login || "$SITE_INIT" == csiro-fallback ]]; then
+    CSIRO_LOGIN_CHECK=/apps/scutils/etc/startup/sc.common.login
+    [[ -x "$CSIRO_LOGIN_CHECK" ]] || {
+        echo "ERROR: CSIRO login check is unavailable: $CSIRO_LOGIN_CHECK" >&2
+        exit 1
+    }
+    if ! env -i \
+        HOME="$ACCOUNT_HOME" \
+        USER="$ACCOUNT_NAME" \
+        LOGNAME="$ACCOUNT_NAME" \
+        SHELL=/bin/bash \
+        PATH="/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin" \
+        "$CSIRO_LOGIN_CHECK"; then
+        echo "ERROR: CSIRO site login check refused this session" >&2
+        exit 1
+    fi
+fi
+
+# Execute the client-requested command only after namespace policy is in place.
+# namespace-ssh-command performs any selected trusted site initialization in
+# the final non-login Bash shell.  User startup files are never sourced.
+exec env -i \
+    HOME="$ACCOUNT_HOME" \
+    USER="$ACCOUNT_NAME" \
+    LOGNAME="$ACCOUNT_NAME" \
+    SHELL=/bin/bash \
+    TERM=dumb \
+    PATH="$SAFE_PATH" \
+    "$ISOLATION" "${POLICY_ARGS[@]}" -- \
+    "$SSH_COMMAND" --site-init "$SITE_INIT" -- "$ORIGINAL_COMMAND"

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Final command launcher for Mode 1 SSH access.
+#
+# This program runs only after namespace-isolation.sh has established the
+# filesystem policy.  It may therefore construct a useful site environment
+# without allowing that environment to influence namespace policy.
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SUITE_DIR="$(dirname -- "$SELF")"
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  namespace-ssh-command [--site-init none|csiro-login|csiro-fallback] -- COMMAND_STRING
+
+The command string is intentionally arbitrary client input.  It is executed
+only after the isolation namespace has been established.
+USAGE
+}
+
+SITE_INIT=none
+while (($#)); do
+    case "$1" in
+        --site-init)
+            (($# >= 2)) || { echo "ERROR: --site-init requires a value" >&2; exit 2; }
+            SITE_INIT="$2"
+            shift 2
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+(($# == 1)) || {
+    echo "ERROR: exactly one command string is required after --" >&2
+    exit 2
+}
+COMMAND_STRING="$1"
+
+case "$SITE_INIT" in
+    none|csiro-login)
+        exec /bin/bash --noprofile --norc -c "$COMMAND_STRING"
+        ;;
+    csiro-fallback)
+        BASH_ENV_FILE="$SUITE_DIR/ssh-site/csiro-bash-env"
+        [[ -r "$BASH_ENV_FILE" ]] || {
+            echo "ERROR: CSIRO SSH environment initializer is unavailable: $BASH_ENV_FILE" >&2
+            exit 1
+        }
+        # Full initialization runs once; the initializer unsets BASH_ENV.
+        # Use csiro-login instead when the client explicitly runs bash -lc.
+        exec env BASH_ENV="$BASH_ENV_FILE" \
+            /bin/bash --noprofile --norc -c "$COMMAND_STRING"
+        ;;
+    *)
+        echo "ERROR: unsupported site initializer: $SITE_INIT" >&2
+        exit 2
+        ;;
+esac

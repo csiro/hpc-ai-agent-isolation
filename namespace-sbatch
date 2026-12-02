@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Controlled sbatch client used inside namespace-isolation.sh.
+
+Intentionally small CLI:
+
+    sbatch SCRIPT [SCRIPT_ARGS ...]
+    sbatch --parsable SCRIPT [SCRIPT_ARGS ...]
+    sbatch [SBATCH_OPTIONS ...] -- SCRIPT [SCRIPT_ARGS ...]
+
+Supported options are allowlisted by the helper; see docs/REFERENCE.md.
+The explicit -- delimiter avoids reimplementing Slurm's very large option
+parser. The helper remains the enforcement point; speaking its socket protocol
+directly does not bypass protected submission.
+"""
+
+import base64
+import json
+import os
+import shutil
+import socket
+import struct
+import sys
+
+MAX_REPLY = 4 * 1024 * 1024
+
+
+def die(msg, code=2):
+    print(f"namespace-sbatch: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def reject_wrap(options):
+    # getopt_long-style long-option abbreviations are the reason for rejecting
+    # all prefixes of --wrap, not merely the full spelling.
+    forbidden = {"--w", "--wr", "--wra", "--wrap"}
+    for opt in options:
+        key = opt.split("=", 1)[0]
+        if key in forbidden:
+            die("--wrap is disabled by the isolation policy")
+
+
+def resolve_script(name):
+    if not name or name == "-":
+        die("stdin script submission is not supported; supply a script filename")
+
+    if name.startswith("/"):
+        candidate = name
+    elif name.startswith("."):
+        candidate = os.path.join(os.getcwd(), name)
+    else:
+        local = os.path.join(os.getcwd(), name)
+        if os.path.isfile(local):
+            candidate = local
+        else:
+            candidate = shutil.which(name) or ""
+
+    if not candidate:
+        die(f"cannot resolve batch script: {name}")
+
+    # Canonicalize before sending the path to the helper. The helper will
+    # canonicalize it again in its original mount namespace before making any
+    # future blessed-job decision.
+    candidate = os.path.realpath(candidate)
+    if not os.path.isfile(candidate):
+        die(f"batch script is not a regular file: {candidate}")
+    if not os.access(candidate, os.R_OK):
+        die(f"batch script is not readable: {candidate}")
+    return candidate
+
+
+def recv_exact(sock, n):
+    chunks = []
+    left = n
+    while left:
+        chunk = sock.recv(left)
+        if not chunk:
+            raise RuntimeError("helper closed the connection")
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
+
+
+def send_message(sock, obj):
+    data = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    sock.sendall(struct.pack("!Q", len(data)) + data)
+
+
+def recv_message(sock):
+    size = struct.unpack("!Q", recv_exact(sock, 8))[0]
+    if size > MAX_REPLY:
+        raise RuntimeError("helper reply is unexpectedly large")
+    return json.loads(recv_exact(sock, size).decode("utf-8"))
+
+
+def usage():
+    print(__doc__.strip())
+
+
+def main(argv):
+    if argv in (["--help"], ["-h"]):
+        usage()
+        return 0
+
+    if not argv:
+        die("missing batch script")
+
+    # A single exact no-value option is sufficient for the Claude Science
+    # daemon. Recognize it before looking for delimiters in script arguments.
+    if (len(argv) >= 2 and argv[0] == "--parsable"
+            and not argv[1].startswith("-")):
+        options = ["--parsable"]
+        rest = argv[1:]
+    elif argv[0].startswith("-"):
+        if "--" not in argv:
+            die("when sbatch CLI options are used, separate them from the script with '--'")
+        sep = argv.index("--")
+        options = argv[:sep]
+        rest = argv[sep + 1 :]
+    else:
+        options = []
+        rest = argv
+
+    if not rest:
+        die("missing batch script after '--'")
+
+    reject_wrap(options)
+
+    script_arg = rest[0]
+    script_args = rest[1:]
+    script_path = resolve_script(script_arg)
+
+    try:
+        with open(script_path, "rb") as fh:
+            script = fh.read()
+    except OSError as exc:
+        die(f"cannot read {script_path}: {exc}", 1)
+
+    socket_name = os.environ.get("NAMESPACE_ISOLATION_SBATCH_SOCKET")
+    if not socket_name:
+        die("sbatch helper endpoint is not available in this environment", 1)
+
+    request = {
+        "version": 1,
+        "action": "submit",
+        "cwd": os.getcwd(),
+        "options": options,
+        "script_name": os.path.basename(script_path),
+        "script_path": script_path,
+        "script_args": script_args,
+        "script_b64": base64.b64encode(script).decode("ascii"),
+        "environment": dict(os.environ),
+    }
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect("\0" + socket_name)
+        send_message(sock, request)
+        reply = recv_message(sock)
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
+        die(f"cannot communicate with sbatch helper: {exc}", 1)
+    finally:
+        sock.close()
+
+    out = reply.get("stdout", "")
+    err = reply.get("stderr", "")
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+
+    if not reply.get("ok", False) and not err:
+        print(f"namespace-sbatch: {reply.get('error', 'submission failed')}", file=sys.stderr)
+
+    return int(reply.get("returncode", 1))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

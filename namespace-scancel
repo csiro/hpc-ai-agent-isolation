@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Cancel scoped whole jobs: scancel [--clusters=CLUSTER] JOB_ID [JOB_ID ...].
+
+Array master IDs cancel the whole array. No elements, steps, filters or signals.
+The host helper enforces the same grammar and checks scheduler owner/scope.
+"""
+import json
+import os
+import re
+import socket
+import struct
+import sys
+
+
+def read_exact(sock, size):
+    result = b''
+    while len(result) < size:
+        chunk = sock.recv(size-len(result))
+        if not chunk:
+            raise ValueError('helper closed the connection')
+        result += chunk
+    return result
+
+
+def main(args):
+    if args in (['--help'], ['-h']):
+        print(__doc__); return 0
+    cluster = None
+    if args and args[0].startswith('--clusters='):
+        cluster = args.pop(0).split('=',1)[1]
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}', cluster) or cluster.lower() == 'all':
+            raise ValueError('specify one cluster, not all')
+    if not 1 <= len(args) <= 32 or any(not re.fullmatch(r'[1-9][0-9]{0,19}', x) for x in args):
+        raise ValueError('expected 1-32 whole-job IDs; no filters, signals, steps or array elements')
+    endpoint = os.environ.get('NAMESPACE_ISOLATION_SBATCH_SOCKET')
+    if not endpoint:
+        raise ValueError('submission/cancellation helper is unavailable')
+    request = json.dumps({'version':1,'action':'cancel','jobs':args,'cluster':cluster}).encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.connect('\0' + endpoint)
+        sock.sendall(struct.pack('!Q',len(request)) + request)
+        size = struct.unpack('!Q',read_exact(sock,8))[0]
+        if size > 4*1024*1024:
+            raise ValueError('oversized helper response')
+        reply = json.loads(read_exact(sock,size))
+    sys.stdout.write(reply.get('stdout','')); sys.stderr.write(reply.get('stderr',''))
+    return int(reply.get('returncode',1))
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError,ValueError,KeyError) as exc:
+        print('namespace-scancel: ' + str(exc), file=sys.stderr)
+        sys.exit(1)

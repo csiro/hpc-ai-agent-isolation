@@ -1,0 +1,47 @@
+# Example reusable isolation policy file for CSIRO HPC (Mode 1 or Mode 2).
+#
+# Copy this file to a private server-side location, replace the placeholder
+# account paths with literal absolute paths, and chmod it 600. In Mode 1, the
+# SSH client must never be allowed to choose the policy-file pathname.
+# In Mode 2, pass the same file to namespace-isolation.sh with --policy-file.
+#
+# No shell expansion is performed. Values such as $HOME, $SCRATCH3DIR and
+# $STOREDIR are intentionally rejected.
+
+HIDE=/datasets
+HIDE=/datastore
+HIDE=/scratch3
+
+RW=/home/REPLACE_WITH_USERNAME/my-project
+RO=/datasets/work/my-project/inputs
+RW=/datasets/work/my-project/my-temp-work
+RW=/scratch3/REPLACE_WITH_USERNAME/my-project
+
+# Mode 1 only; Mode 2 preserves the directory from which isolation is started.
+WORKDIR=/home/REPLACE_WITH_USERNAME/my-project
+# With install.sh, normally replace this with the literal
+# PREFIX/blessed-job-scripts path created by the installer.
+# Installer-managed PREFIX/namespace-isolation-suite automatically uses PREFIX/blessed-job-scripts.
+# Uncomment only to override that default (or for a manual/source-tree install).
+# BLESSED_DIR=/absolute/path/to/reviewed/blessed-job-scripts
+
+# Mode 1: run the site gate before isolation; the client supplies bash -lc
+# for the normal CSIRO environment. Use csiro-fallback for curated setup with
+# direct commands instead. Mode 2 validates but ignores this setting.
+SITE_INIT=csiro-login
+
+# Keep remote launch disabled for the first Claude Science test.
+ALLOW_SSH=no
+ALLOW_SRUN=no
+
+# Required for submissions: create this private directory on shared storage.
+# It must be writable under the policy; this setting grants no RW access.
+# RW=/scratch3/USERNAME/isolation-spool
+# SBATCH_SPOOL_DIR=/scratch3/USERNAME/isolation-spool
+#
+# Optional scoped cancellation across sessions: generate once with
+# python3 -c 'import secrets; print(secrets.token_hex(8))'
+# JOB_SCOPE_ID=REPLACE_WITH_GENERATED_LOWERCASE_HEX
+#
+# Suppress suite status/warnings; errors and command/site output remain visible.
+QUIET=yes
