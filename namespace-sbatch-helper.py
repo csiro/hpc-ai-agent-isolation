@@ -184,7 +184,11 @@ def reject_mounts_beneath(root):
             fields = line.split()
             if len(fields) < 5:
                 continue
-            mountpoint = os.path.realpath(decode_mountinfo_path(fields[4]))
+            # mountinfo already records mountpoints in this process's mount
+            # namespace. Compare decoded paths lexically: realpath() would
+            # access every unrelated mount and can hang on unavailable storage.
+            # Only the trusted root above needs symlink resolution.
+            mountpoint = decode_mountinfo_path(fields[4])
             try:
                 contained = os.path.commonpath([root, mountpoint]) == root
             except ValueError:

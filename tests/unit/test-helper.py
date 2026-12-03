@@ -8,6 +8,7 @@ import stat
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = ROOT / "namespace-sbatch-helper.py"
@@ -17,6 +18,34 @@ spec.loader.exec_module(helper)
 
 
 class HelperPolicyTests(unittest.TestCase):
+    def test_mount_scan_does_not_resolve_unrelated_paths(self):
+        mounts = (
+            "1 0 0:1 / / rw - rootfs rootfs rw\n"
+            "2 1 0:2 / /datasets/lustre/unavailable rw - lustre fs rw\n"
+            "3 1 0:3 / /trusted/blessed-other rw - tmpfs tmpfs rw\n"
+        )
+        def resolve(path):
+            if path != "/alias/blessed":
+                raise AssertionError("unexpected filesystem lookup: " + path)
+            return "/trusted/blessed"
+        with mock.patch.object(helper.os.path, "realpath", side_effect=resolve) as realpath:
+            with mock.patch("builtins.open", mock.mock_open(read_data=mounts)):
+                helper.reject_mounts_beneath("/alias/blessed")
+            realpath.assert_called_once_with("/alias/blessed")
+
+    def test_mount_scan_rejects_root_and_descendants_with_escapes(self):
+        root = "/trusted/blessed jobs"
+        for mountpoint in (r"/trusted/blessed\040jobs",
+                           r"/trusted/blessed\040jobs/sub",
+                           r"/trusted/blessed\040jobs/sub\134name"):
+            with self.subTest(mountpoint=mountpoint):
+                mounts = "1 0 0:1 / " + mountpoint + " rw - tmpfs tmpfs rw\n"
+                with mock.patch.object(helper.os.path, "realpath", return_value=root) as realpath:
+                    with mock.patch("builtins.open", mock.mock_open(read_data=mounts)):
+                        with self.assertRaisesRegex(ValueError, "must not be a mount point"):
+                            helper.reject_mounts_beneath("/alias/blessed")
+                    realpath.assert_called_once_with("/alias/blessed")
+
     def test_reject_wrap_and_abbreviations(self):
         for opt in ("--w", "--wr", "--wra", "--wrap", "--wrap=echo x"):
             with self.subTest(opt=opt), self.assertRaises(ValueError):
