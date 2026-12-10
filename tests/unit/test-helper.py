@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import base64
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ spec.loader.exec_module(helper)
 
 
 class HelperPolicyTests(unittest.TestCase):
+    # StringIO supplies real file iteration on Python 3.6/3.7 as well;
+    # mock_open only gained iteration over read_data in Python 3.8.
     def test_mount_scan_does_not_resolve_unrelated_paths(self):
         mounts = (
             "1 0 0:1 / / rw - rootfs rootfs rw\n"
@@ -29,7 +32,7 @@ class HelperPolicyTests(unittest.TestCase):
                 raise AssertionError("unexpected filesystem lookup: " + path)
             return "/trusted/blessed"
         with mock.patch.object(helper.os.path, "realpath", side_effect=resolve) as realpath:
-            with mock.patch("builtins.open", mock.mock_open(read_data=mounts)):
+            with mock.patch("builtins.open", return_value=io.StringIO(mounts)):
                 helper.reject_mounts_beneath("/alias/blessed")
             realpath.assert_called_once_with("/alias/blessed")
 
@@ -41,7 +44,7 @@ class HelperPolicyTests(unittest.TestCase):
             with self.subTest(mountpoint=mountpoint):
                 mounts = "1 0 0:1 / " + mountpoint + " rw - tmpfs tmpfs rw\n"
                 with mock.patch.object(helper.os.path, "realpath", return_value=root) as realpath:
-                    with mock.patch("builtins.open", mock.mock_open(read_data=mounts)):
+                    with mock.patch("builtins.open", return_value=io.StringIO(mounts)):
                         with self.assertRaisesRegex(ValueError, "must not be a mount point"):
                             helper.reject_mounts_beneath("/alias/blessed")
                     realpath.assert_called_once_with("/alias/blessed")

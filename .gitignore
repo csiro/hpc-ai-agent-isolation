@@ -1,2 +1,5 @@
+__pycache/
+*.pyc
+
 *.sif
 namespace-isolation-suite-*.tar.gz
