@@ -741,18 +741,25 @@ start_helper() {
 # Mount helpers.
 ###############################################################################
 
+remount_bind() {
+    local path="$1" access="$2"
+    # Use the live mount flags. Resolving unrelated fstab entries can
+    # hang on an offline filesystem even when the target is healthy.
+    mount --options-source mtab -o "remount,bind,$access" "$path"
+}
+
 bind_rw() {
     local path="$1"
     suite_message "RW    $path"
     mount --bind "$path" "$path"
-    mount -o remount,bind,rw "$path"
+    remount_bind "$path" rw
 }
 
 bind_ro() {
     local path="$1"
     suite_message "RO    $path"
     mount --bind "$path" "$path"
-    mount -o remount,bind,ro "$path"
+    remount_bind "$path" ro
 }
 
 path_is_beneath_hidden_dir() {
@@ -847,7 +854,7 @@ bind_hidden_dir_with_exceptions() {
 
     if ((${#records[@]} == 0)); then
         mount --bind "$EMPTY_DIR" "$hr"
-        mount -o remount,bind,ro "$hr"
+        remount_bind "$hr" ro
         return 0
     fi
 
@@ -885,7 +892,7 @@ bind_hidden_dir_with_exceptions() {
     # Hide the original tree with the empty skeletal view.  The exception
     # sources remain reachable through their temporary anchors.
     mount --bind "$view" "$hr"
-    mount -o remount,bind,ro "$hr"
+    remount_bind "$hr" ro
 
     # Mount exceptions shallowest-first so a broader exposed subtree can itself
     # contain a more-specific RO/RW exception.
@@ -898,9 +905,9 @@ bind_hidden_dir_with_exceptions() {
 
         mount --bind "$anchor" "$target"
         if [[ "$mode" == RO ]]; then
-            mount -o remount,bind,ro "$target"
+            remount_bind "$target" ro
         else
-            mount -o remount,bind,rw "$target"
+            remount_bind "$target" rw
         fi
         ((idx += 1))
     done
@@ -933,7 +940,7 @@ bind_hidden_file() {
     chmod 0666 "$mask"
 
     mount --bind "$mask" "$path"
-    mount -o remount,bind,ro "$path"
+    remount_bind "$path" ro
 
     umount -- "$stage"
     rmdir -- "$stage"
@@ -1084,7 +1091,7 @@ replace_sbatch() {
     }
     suite_message "WRAP  $REAL_SBATCH -> $SBATCH_CLIENT"
     mount --bind "$SBATCH_CLIENT" "$REAL_SBATCH"
-    mount -o remount,bind,ro "$REAL_SBATCH"
+    remount_bind "$REAL_SBATCH" ro
 }
 
 ###############################################################################
@@ -1248,7 +1255,7 @@ stage_outer() {
             [[ -n "$target" && -x "$SCANCEL_CLIENT" && -e "$target" ]] || { echo 'ERROR: scoped cancellation wrapper/target unavailable' >&2; exit 1; }
             suite_message "WRAP  $target -> $SCANCEL_CLIENT"
             mount --bind "$SCANCEL_CLIENT" "$target"
-            mount -o remount,bind,ro "$target"
+            remount_bind "$target" ro
         fi
     fi
 

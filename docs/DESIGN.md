@@ -82,6 +82,8 @@ The design modifies the existing HPC filesystem view rather than constructing a 
 
 This is deliberate. Site applications, libraries, environment-module installations and most shared filesystems remain visible unless the user explicitly restricts them.
 
+Bind remounts use `mount --options-source mtab` to preserve existing restrictions such as `nosuid`, `nodev` and `noexec` when switching between read-only and read-write access. This avoids looking up unrelated paths in `/etc/fstab`, where an offline filesystem could otherwise stall even a remount of `$HOME`. A policy that directly names an unresponsive path can still stall.
+
 The basic construction is:
 
 ```text

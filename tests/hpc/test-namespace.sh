@@ -117,6 +117,13 @@ grep -qi 'read-only file system' "$NSI_TESTROOT/hidden-file.err" \
     || fail "hidden file write did not report read-only filesystem"
 ok "individual file hiding is read-only"
 
+# The file mask comes from a private tmpfs with all three restrictions.
+mask_options="$(findmnt -n -T "$NSI_TEST_HIDDEN_FILE" -o VFS-OPTIONS)"
+for flag in nosuid nodev noexec; do
+    [[ ",$mask_options," == *",$flag,"* ]] || fail "file mask lost $flag: $mask_options"
+done
+ok "bind remount preserves nosuid, nodev and noexec"
+
 # A hidden parent may selectively re-expose explicit RO/RW descendants.
 [[ -f "$NSI_TEST_HIDDEN_PARENT_RO/input.txt" ]] || fail "RO exception beneath hidden parent is not visible"
 [[ ! -e "$NSI_TEST_HIDDEN_PARENT/private/secret.txt" ]] || fail "non-allowlisted hidden-parent content is visible"
