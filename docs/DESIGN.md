@@ -448,6 +448,10 @@ Direct network clients, scheduler protocols, site services or unexpected remote-
 
 Processes outside the sandbox remain visible through the normal host process namespace, subject to normal kernel permissions and the helper-specific hardening described above.
 
+### Mount metadata remains visible
+
+Hiding a directory covers the original mounts without removing them. `/proc/self/mountinfo` can still reveal mount points, project names and filesystem sources even when the corresponding paths are inaccessible. Tools that scan the mount table still process these entries.
+
 ### Environment variables are inherited
 
 Secrets in environment variables are not filtered. Users must remove sensitive credentials before launching an agent.
@@ -560,6 +564,8 @@ Future versions could adopt one or more of the following:
 - extend the current fixed-policy scoped SSH entrypoint with carefully validated per-project policy file selection;
 - strengthen validation of Slurm-managed filesystem paths;
 - or use Husk directly where its security model and workflow restrictions fit the workload.
+
+For Claude Science, an optional Bubblewrap launcher could bind selected directories from the already isolated view (such as the masked `/datasets` tree) instead of recursively binding `/`. This could shorten `/proc/self/mountinfo` and speed up repeated scans during startup. It would not address Claude Science's separate ownership checks for Slurm commands such as `sbatch` and `scontrol`: host root can appear as `nobody` inside the namespace, and the suite's `sbatch` wrapper may be user-owned.
 
 The current implementation intentionally favors a relatively small, understandable mechanism that preserves conventional HPC workflows while adding useful guardrails around AI agents.
 
